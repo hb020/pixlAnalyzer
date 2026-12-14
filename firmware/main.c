@@ -31,11 +31,20 @@
 #endif
 
 // debugging only: show FPS indicator
-// #define SHOW_FPS_INDICATOR
+//#define SHOW_FPS_INDICATOR
 
 // LCD Pins
 #define PIN_LCD_SCL 26
 #define PIN_LCD_MOSI 25
+// Fast GPIO direct register access
+// The nRF5 SDK is built to handle the nRF52840 and nRF53832. We can do it faster
+// knowing that we're running on the nRF52832
+volatile uint32_t *pGPIOSET = &NRF_P0->OUTSET;
+volatile uint32_t *pGPIOCLR = &NRF_P0->OUTCLR;
+static const uint32_t LCD_SCL_MASK = (1UL << PIN_LCD_SCL);
+static const uint32_t LCD_MOSI_MASK = (1UL << PIN_LCD_MOSI);
+
+#define PIN_FLASH_CS 18
 #define PIN_LCD_CS 27
 #define PIN_LCD_DC 28
 #define PIN_LCD_RST 29
@@ -48,6 +57,9 @@
 #define PIN_BTN_RIGHT 7
 #define PIN_ADC_INPUT 2
 #define PIN_CHRG_STAT 3
+
+// Green LED (active low)
+#define PIN_GREEN_LED 31
 
 // Spectrum Analyzer Settings
 #define SCAN_BASE_FREQ 2400 // in MHz
@@ -75,7 +87,7 @@
 #define DEFAULT_CONTRAST 32
 #define MIN_CONTRAST 0
 #else
-#define DEFAULT_CONTRAST 32
+#define DEFAULT_CONTRAST 62
 // 16 is too low, you'll see nothing on ST7565
 #define MIN_CONTRAST 16
 #define MIN_BACKLIGHT 0
@@ -100,7 +112,7 @@ static uint8_t m_rssi_peak[BANDWIDTH];
 static float m_rssi_floating[BANDWIDTH];
 
 // array with waterfall data
-static uint8_t m_waterfall_data[DISP_W][4];
+static uint32_t m_waterfall_data[DISP_W];
 
 #ifdef SHOW_FPS_INDICATOR
 static uint32_t m_frame_count = 0;
@@ -393,18 +405,37 @@ static ret_code_t pwm_uninit(void)
 // Low-Level Display Driver (OLED and LCD SPI communication)
 // --------------------------------------------------------------------------
 
-static void lcd_spi_byte(uint8_t data)
+static void __inline lcd_spi_byte(uint8_t data)
 {
-    for (int i = 7; i >= 0; i--)
-    {
-        if (data & (1 << i))
-            nrf_gpio_pin_set(PIN_LCD_MOSI);
-        else
-            nrf_gpio_pin_clear(PIN_LCD_MOSI);
-
-        nrf_gpio_pin_set(PIN_LCD_SCL);
-        nrf_gpio_pin_clear(PIN_LCD_SCL);
+    if (data == 0 || data == 0xff) { // special case can go faster
+        if (data & 0x80) {
+            *pGPIOSET = LCD_MOSI_MASK;
+        } else {
+            *pGPIOCLR = LCD_MOSI_MASK;
+        }
+        for (int i = 7; i >= 0; i--) {
+            *pGPIOSET = LCD_SCL_MASK;
+            *pGPIOCLR = LCD_SCL_MASK;
+        }
+    } else {
+        for (int i = 7; i >= 0; i--) {
+            if (data & 0x80) {
+                *pGPIOSET = LCD_MOSI_MASK;
+            } else {
+                *pGPIOCLR = LCD_MOSI_MASK;
+            }
+            *pGPIOSET = LCD_SCL_MASK;
+            data <<= 1;
+            *pGPIOCLR = LCD_SCL_MASK;
+        }
     }
+}
+
+void flash_write_cmd(uint8_t cmd)
+{
+    nrf_gpio_pin_clear(PIN_FLASH_CS);
+    lcd_spi_byte(cmd);
+    nrf_gpio_pin_set(PIN_FLASH_CS);
 }
 
 void lcd_write_cmd(uint8_t cmd)
@@ -436,6 +467,8 @@ void lcd_init(void)
     nrf_gpio_cfg_output(PIN_LCD_DC);
     nrf_gpio_cfg_output(PIN_LCD_RST);
     nrf_gpio_cfg_output(PIN_LCD_BL);
+
+    nrf_gpio_cfg_input(PIN_GREEN_LED, NRF_GPIO_PIN_PULLUP); // the IR demodulator
 
     nrf_gpio_pin_set(PIN_LCD_CS);
     nrf_gpio_pin_set(PIN_LCD_BL);
@@ -494,27 +527,32 @@ void lcd_uninit(void)
 #ifdef OLED_TYPE_SH1106
     lcd_write_cmd(0xAE);
 #else
-    lcd_write_cmd(0xAE);
+    lcd_write_cmd(0xAE); // power off
+    lcd_write_cmd(0xa5); // all pixels on saves power for some reason
     pwm_uninit();
 #endif
     nrf_gpio_pin_clear(PIN_LCD_BL);
     nrf_delay_ms(100);
     nrf_gpio_cfg_default(PIN_LCD_SCL);
     nrf_gpio_cfg_default(PIN_LCD_MOSI);
-    nrf_gpio_cfg_default(PIN_LCD_CS);
+    // Leave the CS pin as OUTPUT/high, otherwise about 300uA
+    // of current will leak during deep sleep
+//    nrf_gpio_cfg_default(PIN_LCD_CS);
     nrf_gpio_cfg_default(PIN_LCD_DC);
     nrf_gpio_cfg_default(PIN_LCD_RST);
     nrf_gpio_cfg_default(PIN_LCD_BL);
 }
 
-void lcd_flush(void)
+void lcd_flush(uint8_t u8RowMask)
 {
-    for (uint8_t page = 0; page < 8; page++)
-    {
-        lcd_write_cmd(0xB0 + page);
-        lcd_write_cmd(0x00 | (LCD_START_COL & 0x0F));
-        lcd_write_cmd(0x10 | ((LCD_START_COL >> 4) & 0x0F));
-        lcd_write_data_block(&m_frame_buffer[page * DISP_W], DISP_W);
+    for (uint8_t page = 0; page < 8; page++) {
+        if (u8RowMask & 1) { // only send rows that change
+            lcd_write_cmd(0xB0 + page);
+            lcd_write_cmd(0x00 | (LCD_START_COL & 0x0F));
+            lcd_write_cmd(0x10 | ((LCD_START_COL >> 4) & 0x0F));
+            lcd_write_data_block(&m_frame_buffer[page * DISP_W], DISP_W);
+        }
+        u8RowMask >>= 1;
     }
 }
 
@@ -680,14 +718,30 @@ void draw_pixel(int x, int y, bool on)
 
 void draw_vline(int x, int y1, int y2)
 {
-    if (y1 > y2)
-    {
-        int t = y1;
-        y1 = y2;
-        y2 = t;
+    uint8_t u8Mask, u8, *d;
+    
+    if (x >= 0 && x < DISP_W && y1 >= 0 && y1 < DISP_H && y2 >= 0 && y2 < DISP_H) {
+        if (y1 > y2)
+        {
+            int t = y1;
+            y1 = y2;
+            y2 = t;
+        }
+        d = &m_frame_buffer[x + ((y1/8)*DISP_W)];
+        u8 = d[0];
+        u8Mask = 1 << (y1 & 7);
+        for (int y = y1; y <= y2; y++) {
+            u8 |= u8Mask;
+            u8Mask <<= 1;
+            if (u8Mask == 0) { // next byte row
+                d[0] = u8;
+                d += DISP_W;
+                u8 = d[0];
+                u8Mask = 1;
+            }
+        }
+        d[0] = u8; // write any pixels not yet flushed
     }
-    for (int y = y1; y <= y2; y++)
-        draw_pixel(x, y, true);
 }
 
 void draw_box(int x, int y, int w, int h, bool fill, bool color)
@@ -762,13 +816,21 @@ void draw_char_buf(int x, int y,  char c)
     if (c < FONT_START || c > FONT_END)
         c = FONT_START;
     c -= FONT_START;
-    for (int i = 0; i < 5; i++)
-    {
-        uint8_t line = font5x7[(int)c][i];
-        for (int j = 0; j < 8; j++)
-        {
-            if (line & (1 << j))
-                draw_pixel(x + i, y + j, true);
+    
+    if ((y & 7) == 0) { // faster case when Y is aligned with a byte row
+        uint8_t *s, *d;
+        d = &m_frame_buffer[x + ((y/8)*DISP_W)];
+        s = (uint8_t *)&font5x7[(int)c][0];
+        for (int i=0; i<5; i++) {
+            *d++ = *s++;
+        }
+    } else {
+        for (int i = 0; i < 5; i++) {
+            uint8_t line = font5x7[(int)c][i];
+            for (int j = 0; j < 8; j++) {
+                if (line & (1 << j))
+                    draw_pixel(x + i, y + j, true);
+            }
         }
     }
 }
@@ -862,8 +924,8 @@ void draw_text_buf_right(int y, const char *str)
 // --------------------------------------------------------------------------
 // forward declaration
 uint32_t get_time_ms(void);
-
-/** 
+uint32_t get_time_us(void);
+/**
  * @brief Detect if the mid button is pressed.
  * If `detection_mode` is 0, it will only return True on the transition from not pressed to pressed (button press event).
  * If `detection_mode` is 1, it will return True if the button has been held down (but do not detect length).
@@ -1031,6 +1093,12 @@ void buttons_init(void)
     btn_mid(-1); // initialize previous state
     btn_left(true); // initialize previous state
     btn_right(true); // initialize previous state
+    
+    uint32_t core_debug = CoreDebug->DEMCR;
+    CoreDebug->DEMCR = core_debug | CoreDebug_DEMCR_TRCENA_Msk;
+    uint32_t dwt_ctrl = DWT->CTRL;
+    DWT->CTRL = dwt_ctrl | DWT_CTRL_CYCCNTENA_Msk;
+    DWT->CYCCNT = 0; // start counter from 0
 }
 
 #pragma endregion Buttons
@@ -1048,10 +1116,18 @@ void buttons_init(void)
  **/
 void enter_deep_sleep(void)
 {
+    // Set SPI FLASH into deep sleep mode
+    nrf_gpio_cfg_output(PIN_FLASH_CS);
+    flash_write_cmd(0xb9); // deep power down mode
+    // leave SPI FLASH CS configured as OUTPUT/high otherwise about 160uA
+    // of current will leak during deep sleep
+ //   nrf_gpio_cfg_default(PIN_FLASH_CS);
+    
     memset(m_frame_buffer, 0, 1024);
-    lcd_flush();
+    lcd_flush(0xff);
     lcd_uninit();
 
+    NRF_SAADC->ENABLE = 0; // disable ADC
     NRF_RADIO->TASKS_DISABLE = 1;
     while (!NRF_RADIO->EVENTS_DISABLED)
         ;
@@ -1073,10 +1149,17 @@ void timer_init(void)
     NRF_TIMER0->TASKS_START = 1;
 }
 
+// CPU clock divided by 64 = microseconds
+uint32_t get_time_us(void)
+{
+    return (uint32_t)(DWT->CYCCNT / 64);
+}
+
 uint32_t get_time_ms(void)
 {
-    NRF_TIMER0->TASKS_CAPTURE[0] = 1;
-    return (NRF_TIMER0->CC[0]) / 1000;
+    return get_time_us() / 1000;
+//    NRF_TIMER0->TASKS_CAPTURE[0] = 1;
+//    return (NRF_TIMER0->CC[0]) / 1000;
 }
 
 #pragma endregion Power Management and Timer
@@ -1345,7 +1428,7 @@ void show_boot_screen(void)
     draw_text_buf_centered(35, "ANALYZER");
     draw_text_buf_centered(45, "ATC1441");
 
-    lcd_flush();
+    lcd_flush(0xff);
     nrf_delay_ms(1500);
 }
 
@@ -1371,7 +1454,7 @@ void check_power_on_sequence(void)
         if (!btn_mid(1)) // this is the only use of raw button read: need to see if it is still pressed.
         {
             memset(m_frame_buffer, 0, 1024);
-            lcd_flush();
+            lcd_flush(0xff);
             enter_deep_sleep();
         }
 
@@ -1380,7 +1463,7 @@ void check_power_on_sequence(void)
 
         draw_filled_bar(-1, 38, 100, 8, i, 19, true);
 
-        lcd_flush();
+        lcd_flush(0xff);
         nrf_delay_ms(50);
     }
 }
@@ -1469,14 +1552,9 @@ void process_scanner_waterfall(void)
         int freq_idx = column_to_freq(x);
         uint8_t val = m_rssi_current[freq_idx];
         bool pixel_on = (val < WATERFALL_MINIMUM_VALUE); // this is a threshold for turning the pixel on
-        uint32_t col = (m_waterfall_data[x][3] << 24) | (m_waterfall_data[x][2] << 16) | (m_waterfall_data[x][1] << 8) | m_waterfall_data[x][0];
-        col <<= 1;
-        if (pixel_on)
-            col |= 1;
-        m_waterfall_data[x][0] = (col & 0xFF);
-        m_waterfall_data[x][1] = (col >> 8) & 0xFF;
-        m_waterfall_data[x][2] = (col >> 16) & 0xFF;
-        m_waterfall_data[x][3] = (col >> 24) & 0xFF;
+        uint32_t col = m_waterfall_data[x];
+        col = (col << 1) | (uint32_t)pixel_on;
+        m_waterfall_data[x] = col;
     }
 }
 
@@ -1487,14 +1565,18 @@ void process_scanner_waterfall(void)
  **/
 void render_scanner_waterfall(void)
 {
+    uint8_t *d, *s;
     // Draw Waterfall (Bottom half)
     int start_page = SPECTRUM_H / 8;
-    for (int x = 0; x < DISP_W; x++)
-    {
-        for (int p = 0; p < 4; p++)
-        {
-            if (start_page + p < 8)
-                m_frame_buffer[x + (start_page + p) * DISP_W] = m_waterfall_data[x][p];
+    for (int p = 0; p < 4; p++) {
+        if (start_page + p < 8) {
+            d = &m_frame_buffer[(start_page+p)*DISP_W];
+            s = (uint8_t *)m_waterfall_data;
+            s += p;
+            for (int x = 0; x < DISP_W; x++) {
+                *d++ = s[0];
+                s += sizeof(m_waterfall_data[0]);
+            }
         }
     }
 }
@@ -1572,6 +1654,8 @@ void render_scanner_channels(int mode)
  **/
 void render_scanner(void)
 {
+    static uint8_t old_selection = 0xff, draw_mask; // assume only top half needs drawing
+    
     memset(m_frame_buffer, 0, 1024);
 
     for (int x = 0; x < DISP_W; x++)
@@ -1624,15 +1708,22 @@ void render_scanner(void)
     {
         case SCAN_MODE_FREQUENCY:
             render_scanner_waterfall();
+            draw_mask = 0xff; // redraw the whole screen
             break;
         case SCAN_MODE_802_15_4:
         case SCAN_MODE_802_11:
         case SCAN_MODE_BLE:
+            draw_mask = 0xf; // draw top half only
             render_scanner_channels(scanner_selection);
             break;
         default:
+            draw_mask = 0xf;
             draw_text_buf_centered(0, "UNKNOWN MODE");
             break;
+    }
+    if (scanner_selection != old_selection) {
+        draw_mask = 0xff; // draw the whole thing
+        old_selection = scanner_selection;
     }
 
     // Info Text
@@ -1658,7 +1749,7 @@ void render_scanner(void)
     // Battery Status
     render_battery();
 
-    lcd_flush();
+    lcd_flush(draw_mask);
 }
 
 /**
@@ -1680,7 +1771,7 @@ void render_info(void)
     draw_text_buf(4, 44, "Credit Codebase:");
     draw_text_buf(4, 52, "solosky/pixl.js");
 
-    lcd_flush();
+    lcd_flush(0xff);
 }
 
 // The left alignment column for settings items
@@ -1773,7 +1864,7 @@ void render_settings(bool setting_selected)
         }
     }    
 
-    lcd_flush();
+    lcd_flush(0xff);
 }
 
 // The left alignment column for menu items
@@ -1838,7 +1929,7 @@ void render_menu(void)
         render_menu_item(line);
     }
 
-    lcd_flush();
+    lcd_flush(0xff);
 }
 
 
@@ -1850,7 +1941,7 @@ void render_goto_sleep(void)
 {
     memset(m_frame_buffer, 0, 1024);
     draw_text_buf_centered(30, "GOODBYE");
-    lcd_flush();
+    lcd_flush(0xff);
     nrf_delay_ms(1000);
     enter_deep_sleep(); // This function does not return
 }
@@ -1864,7 +1955,7 @@ void render_goto_dfu(void)
 {
     memset(m_frame_buffer, 0, 1024);
     draw_text_buf_centered(30, "ENTERING DFU...");
-    lcd_flush();
+    lcd_flush(0xff);
     nrf_delay_ms(1000);
 
     // Signal to bootloader to enter DFU mode
@@ -2064,13 +2155,13 @@ int main(void)
 {
     // Init Hardware
     settings_init();
-    timer_init();
+ //   timer_init();
     buttons_init();
     lcd_init();
 
     // Clear Screen
     memset(m_frame_buffer, 0, 1024);
-    lcd_flush();
+    lcd_flush(0xff);
 
     // Boot Sequence
     check_power_on_sequence();
